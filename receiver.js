@@ -3,6 +3,7 @@ const WebSocket = require('ws');
 const http = require('http');
 const net = require('net');
 const path = require('path');
+const crypto = require('crypto');
 const { PassThrough } = require('stream');
 const archiver = require('archiver'); // npm install archiver
 
@@ -30,6 +31,8 @@ const GUI_HTML = `
     .hash { font-family: monospace; background: #f5f5f5; padding: 0.3rem 0.6rem; border-radius: 4px; }
     .file-progress { margin: 0.5rem 0; }
     .flex { display: flex; gap: 1rem; align-items: center; flex-wrap: wrap; }
+    .download-link { display: inline-block; margin-top: 1rem; padding: 0.8rem 1.5rem; background: #1a73e8; color: white; text-decoration: none; border-radius: 6px; font-weight: 600; }
+    .download-link:hover { background: #1557b0; }
 </style>
 </head>
 <body>
@@ -48,11 +51,13 @@ const GUI_HTML = `
         <div id="fileList"></div>
         <div style="margin-top:0.5rem;"><strong>Master Hash:</strong> <span id="masterHash" class="hash"></span></div>
         <div id="downloadSpeed" style="margin-top:0.5rem;"></div>
-        <div style="margin-top:1rem;"><a id="downloadLink" href="#" style="display:none; font-size:1.2rem;">⬇ Click here to download the file</a></div>
+        <div style="margin-top:1rem;"><a id="downloadLink" href="#" style="display:none;" class="download-link">⬇ Click here to download the file</a></div>
     </div>
 </div>
 <script>
-    const ws = new WebSocket('ws://' + window.location.host);
+    // Use secure WebSocket if on HTTPS
+    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const ws = new WebSocket(protocol + '//' + window.location.host);
     let selectedSenderId = null;
     let downloading = false;
 
@@ -69,10 +74,11 @@ const GUI_HTML = `
             const link = document.getElementById('downloadLink');
             link.href = msg.url;
             link.style.display = 'inline-block';
-            link.textContent = '⬇ Download now (' + msg.filename + ')';
+            link.textContent = '⬇ Download ' + msg.filename + ' (' + (msg.size / 1024 / 1024).toFixed(1) + ' MB)';
             setStatus('✅ Download ready');
             downloading = false;
-            document.getElementById('downloadBtn').disabled = false;
+            const btn = document.getElementById('downloadBtn');
+            if (btn) btn.disabled = false;
         }
         else if (msg.type === 'complete') {
             setStatus('✅ Transfer finished');
@@ -80,14 +86,26 @@ const GUI_HTML = `
         else if (msg.type === 'error') {
             setStatus('❌ ' + msg.message);
             downloading = false;
-            document.getElementById('downloadBtn').disabled = false;
+            const btn = document.getElementById('downloadBtn');
+            if (btn) btn.disabled = false;
         }
+    };
+
+    ws.onopen = () => {
+        setStatus('Connected to server');
+    };
+
+    ws.onclose = () => {
+        setStatus('Disconnected from server');
     };
 
     function renderSenders(list) {
         const div = document.getElementById('senders');
         div.innerHTML = '<h3>Available Senders</h3>';
-        if (!list.length) div.innerHTML += '<p>No senders online.</p>';
+        if (!list || !list.length) {
+            div.innerHTML += '<p>No senders online. Please wait for a sender to register.</p>';
+            return;
+        }
         list.forEach(s => {
             const el = document.createElement('div');
             el.className = 'sender';
@@ -112,6 +130,8 @@ const GUI_HTML = `
                 setStatus('Requesting download...');
                 // Hide old download link
                 document.getElementById('downloadLink').style.display = 'none';
+                // Show progress
+                document.getElementById('progress').style.display = 'block';
             };
             div.appendChild(btn);
         }
@@ -139,10 +159,15 @@ const GUI_HTML = `
         ws.send(JSON.stringify({ type: 'connect_tracker' }));
         document.getElementById('connectBtn').disabled = true;
         document.getElementById('refreshBtn').disabled = false;
+        setStatus('Connecting to tracker...');
     };
     document.getElementById('refreshBtn').onclick = () => {
         ws.send(JSON.stringify({ type: 'connect_tracker' }));
+        setStatus('Refreshing senders...');
     };
+
+    // Auto-connect on load
+    document.getElementById('connectBtn').click();
 </script>
 </body>
 </html>`;
@@ -155,7 +180,7 @@ const server = http.createServer((req, res) => {
         const download = downloads.get(id);
         if (!download) {
             res.writeHead(404);
-            res.end('Download not found');
+            res.end('Download not found or expired');
             return;
         }
 
@@ -191,6 +216,18 @@ const server = http.createServer((req, res) => {
         return;
     }
 
+    // Health check for Render
+    if (req.url === '/health') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+            status: 'ok',
+            activeDownloads: downloads.size,
+            trackerConnected: tracker !== null && tracker.readyState === WebSocket.OPEN,
+            timestamp: new Date().toISOString()
+        }));
+        return;
+    }
+
     // Default: serve GUI
     res.writeHead(200, { 'Content-Type': 'text/html' });
     res.end(GUI_HTML);
@@ -208,45 +245,82 @@ localWSS.on('connection', (ws) => {
             const m = JSON.parse(raw);
             if (m.type === 'connect_tracker') connectTracker();
             else if (m.type === 'request_download') requestDownload(m.senderId);
-        } catch (e) {}
+        } catch (e) {
+            console.error('Error processing message:', e);
+        }
     });
-    ws.on('close', () => { gui = null; });
+    ws.on('close', () => { 
+        gui = null; 
+    });
 });
 
-// ============== Tracker connection ==============
+// ============== Tracker connection with retry ==============
 let tracker = null;
+let reconnectAttempts = 0;
+let reconnectTimer = null;
 
 function connectTracker() {
     if (tracker) {
         tracker.close();
         tracker = null;
     }
+
+    if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+    }
+
+    console.log('🔄 Connecting to tracker...');
     const newTracker = new WebSocket(TRACKER_URL);
+
     newTracker.onopen = () => {
         tracker = newTracker;
+        reconnectAttempts = 0;
+        console.log('✅ Connected to tracker');
         newTracker.send(JSON.stringify({ type: 'register', peerType: 'receiver' }));
         if (gui) gui.send(JSON.stringify({ type: 'status', msg: 'Connected to tracker' }));
     };
+
     newTracker.onmessage = (e) => {
-        const m = JSON.parse(e.data);
-        if (m.type === 'available_senders') {
-            if (gui) gui.send(JSON.stringify({ type: 'senders', senders: m.senders }));
-        } else if (m.type === 'tcp_info') {
-            startStreamDownload(m.host, m.port);
+        try {
+            const m = JSON.parse(e.data);
+            if (m.type === 'available_senders') {
+                if (gui) gui.send(JSON.stringify({ type: 'senders', senders: m.senders }));
+            } else if (m.type === 'tcp_info') {
+                startStreamDownload(m.host, m.port);
+            } else if (m.type === 'registered') {
+                console.log(`🔑 Registered with ID: ${m.peerId}`);
+            }
+        } catch (err) {
+            console.error('Error parsing tracker message:', err);
         }
     };
+
     newTracker.onclose = () => {
         if (tracker === newTracker) tracker = null;
-        console.log('Tracker disconnected, will retry on next request');
+        console.log('⚠️ Tracker disconnected');
+        if (gui) gui.send(JSON.stringify({ type: 'status', msg: 'Tracker disconnected' }));
+
+        // Attempt to reconnect with exponential backoff
+        const delay = Math.min(1000 * Math.pow(2, reconnectAttempts), 30000);
+        reconnectAttempts++;
+        console.log(`🔄 Reconnecting in ${delay/1000}s... (attempt ${reconnectAttempts})`);
+        reconnectTimer = setTimeout(connectTracker, delay);
     };
-    newTracker.onerror = () => {};
+
+    newTracker.onerror = (err) => {
+        console.error('Tracker error:', err.message);
+        // Close will be triggered
+    };
 }
 
 function requestDownload(senderId) {
     if (tracker && tracker.readyState === WebSocket.OPEN) {
         tracker.send(JSON.stringify({ type: 'request_download', senderId }));
+        console.log(`📤 Download requested from ${senderId}`);
     } else {
         if (gui) gui.send(JSON.stringify({ type: 'error', message: 'Tracker not connected' }));
+        console.error('❌ Cannot request download: tracker not connected');
     }
 }
 
@@ -262,7 +336,7 @@ let currentFileBuffer = Buffer.alloc(0);
 let bytesRemainingInFile = 0;
 let downloadId = null;
 let passthroughStream = null;
-let zipArchive = null; // if using zip
+let zipArchive = null;
 
 function startStreamDownload(host, port) {
     // Abort any existing download
@@ -293,6 +367,14 @@ function startStreamDownload(host, port) {
     client = net.createConnection({ host, port }, () => {
         console.log(`🔗 TCP connected to ${host}:${port}`);
         if (gui) gui.send(JSON.stringify({ type: 'status', msg: 'TCP connected, receiving...' }));
+    });
+
+    // Set timeout for the connection
+    client.setTimeout(30000);
+    client.on('timeout', () => {
+        console.error('TCP connection timeout');
+        client.destroy();
+        if (gui) gui.send(JSON.stringify({ type: 'error', message: 'Connection timeout' }));
     });
 
     client.on('data', (chunk) => {
@@ -338,7 +420,8 @@ function startStreamDownload(host, port) {
                         gui.send(JSON.stringify({
                             type: 'download_ready',
                             url: url,
-                            filename: filename
+                            filename: filename,
+                            size: totalSize
                         }));
                     }
 
@@ -350,10 +433,13 @@ function startStreamDownload(host, port) {
 
                     // If multiple files, we'll archive on the fly using archiver
                     if (files.length > 1) {
-                        // We'll use archiver to write to passthroughStream
                         zipArchive = archiver('zip', { zlib: { level: 9 } });
                         zipArchive.pipe(passthroughStream);
-                        // We'll add files as they complete
+                        // Handle zip errors
+                        zipArchive.on('error', (err) => {
+                            console.error('ZIP error:', err);
+                            passthroughStream.destroy(err);
+                        });
                     }
 
                     return;
@@ -408,7 +494,7 @@ function startStreamDownload(host, port) {
                             // Single file: write directly to passthroughStream
                             passthroughStream.write(chunkData);
                         } else {
-                            // Multiple files: we need to accumulate per file then add to zip
+                            // Multiple files: accumulate per file then add to zip
                             if (!fileInfo._buffer) fileInfo._buffer = Buffer.alloc(0);
                             fileInfo._buffer = Buffer.concat([fileInfo._buffer, chunkData]);
                         }
@@ -498,6 +584,7 @@ function stopSpeedTimer() {
 // ============== Start server ==============
 server.listen(LOCAL_PORT, '0.0.0.0', () => {
     console.log(`🌐 Receiver running at http://0.0.0.0:${LOCAL_PORT}`);
+    console.log(`   Health check: http://0.0.0.0:${LOCAL_PORT}/health`);
     if (process.env.NODE_ENV !== 'production') {
         openBrowser(`http://127.0.0.1:${LOCAL_PORT}`);
     }
